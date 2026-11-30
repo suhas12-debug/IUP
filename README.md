@@ -1,14 +1,12 @@
 # LiDAR and Camera Fusion for Reliable Obstacle Detection in Software Defined Vehicles
 
-A sensor-agnostic camera + LiDAR 3D object detector that keeps working when a sensor is missing or degraded, such as a sparse 16-beam LiDAR.
-
-KLE Technological University, Department of Electronics and Communication Engineering (CIM Lab), Independent Research Project (IRP).
+A 3D object detector that keeps working when LiDAR is sparse (16 beams, like a Velodyne VLP-16) or the camera is degraded. A fine-tuned PointPillars LiDAR detector is combined with image evidence from a pretrained YOLO through a small rescoring rule, and the repository also documents a learned camera-LiDAR fusion model that did not help (a negative result, with the bugs we found on the way).
 
 ## Problem Statement
 
 Software Defined Vehicles depend on perception that stays reliable in real conditions. Most 3D detectors are trained for one fixed sensor setup, usually a dense 64-beam LiDAR, and their accuracy drops sharply when that setup changes. A cheaper 16-beam LiDAR gives far fewer points, a camera can be blocked or poorly lit, and either sensor can fail on the road.
 
-This project builds a single detector that takes a camera, a LiDAR, or both, and detects cars, pedestrians and cyclists as 3D bounding boxes. The goal is that accuracy degrades gracefully when a sensor is removed or the LiDAR is thinned from 64 to 32 to 16 beams. The system is intended for a lab buggy fitted with a Velodyne VLP-16 and a RealSense D435 camera.
+This project builds a detector that degrades gracefully when the LiDAR is thinned from 64 to 32 to 16 beams or the camera is dark, blurred or blocked, and detects cars, pedestrians and cyclists as 3D bounding boxes. The target platform is a lab buggy fitted with a Velodyne VLP-16 and a RealSense D435 camera.
 
 ## Team Members
 
@@ -24,50 +22,60 @@ This project builds a single detector that takes a camera, a LiDAR, or both, and
 |---|---|
 | Deep learning | Python, PyTorch |
 | 3D detection framework | OpenPCDet, PointPillars |
-| Camera branch | ResNet-18 image encoder, depth head, Lift-Splat projection to bird's-eye view (BEV) |
-| Fusion | Sensor-agnostic attention fusion with modality dropout and LiDAR-to-camera feature distillation |
+| Camera evidence | Ultralytics YOLOv8 (v8x for the study, v8n for the buggy), scikit-learn (rescoring rule) |
+| Experimental learned fusion | ResNet-18 encoder, depth head, Lift-Splat BEV, attention fusion with modality dropout and distillation |
 | Dataset | KITTI 3D Object Detection |
-| Training hardware | NVIDIA RTX 2080 Ti workstation, Kaggle GPU notebooks |
+| Training and evaluation hardware | NVIDIA RTX 2080 Ti workstation, Kaggle GPU notebooks |
 | Target hardware | Velodyne VLP-16 LiDAR, Intel RealSense D435 camera, CPU-only PC |
-| Deployment (planned) | ONNX export, ROS2 baseline (YOLO + PointPillars) |
+| Deployment (planned) | ONNX export, ROS2 (YOLO + PointPillars) |
 
 ## Approach
 
-1. **LiDAR branch:** PointPillars converts the point cloud into a BEV feature map.
-2. **Camera branch:** a ResNet-18 encoder predicts per-pixel depth, then each pixel is lifted into 3D and projected onto the same BEV grid. Depth is supervised from LiDAR points projected into the image.
-3. **Sensor-agnostic fusion:** the two BEV maps are combined per cell with attention. A learned "absent" embedding stands in for a missing sensor, so one model handles LiDAR-only, camera-only and both.
-4. **Detection head:** an anchor-based head predicts 3D boxes from the fused BEV features.
-5. **Robust training:** modality dropout randomly hides a sensor during training, beam thinning and height shift imitate a sparse, lower-mounted LiDAR, and a distillation loss teaches the camera path to reproduce LiDAR features.
+1. **LiDAR branch:** PointPillars fine-tuned with beam thinning (64, 32, 16 beams) and height-shift augmentation so it tolerates sparse scans from a lower-mounted sensor.
+2. **Camera evidence by late fusion:** YOLO runs on the image. Each 3D box is projected into the image, and its overlap with YOLO's car, person and bike boxes, plus its score and distance, goes into a per-class logistic regression (five weights each) that produces the new score. No camera network is trained.
+3. **Robustness:** the rescorer is fitted on clean plus degraded (dark, blurred, blocked) images. If the camera is off or unhealthy for the whole run, the original LiDAR scores are used.
+4. **Experimental learned fusion (negative result):** a camera branch with Lift-Splat BEV, attention fusion, modality dropout and LiDAR-to-camera distillation. After three fixes it did not improve on LiDAR alone; the code and analysis are kept for reference.
+
+## Results (KITTI validation, 3D AP_R40, Moderate)
+
+**Late fusion with YOLOv8x** (LiDAR only, then with YOLO rescoring):
+
+| Beams | Car | Pedestrian | Cyclist |
+|---|---|---|---|
+| 64 | 75.7 to 77.0 | 49.1 to 56.8 | 62.1 to 69.4 |
+| 32 | 70.3 to 71.3 | 46.0 to 52.2 | 52.3 to 59.0 |
+| 16 | 59.8 to 61.1 | 39.7 to 45.0 | 37.7 to 47.1 |
+
+Rescorer fitted on separate halves of the validation set (cross-fitted), so no detection is scored by a model that saw it.
+
+**Degraded camera, 16 beams** (Car / Pedestrian / Cyclist; LiDAR only is 59.8 / 39.7 / 37.7). Rescorer fitted on clean plus degraded images:
+
+| Image | YOLOv8x | YOLOv8n |
+|---|---|---|
+| Clean | 61.1 / 45.9 / 45.7 | 60.8 / 45.3 / 43.8 |
+| Dark | 60.4 / 45.0 / 43.0 | 60.1 / 44.3 / 39.5 |
+| Blurred | 59.4 / 41.3 / 37.5 | 59.0 / 41.1 / 37.2 |
+| Blocked | 59.8 / 39.9 / 36.9 | 59.8 / 39.9 / 37.2 |
+
+A rescorer fitted on clean images only drops below LiDAR-only on blurred images. Falling back per image (instead of for the whole run) mixes two score scales and hurts; fallback is applied to the whole run.
+
+**Learned fusion (negative result).** A LiDAR-only control with the same training recipe matches the fusion model's LiDAR mode within about one point. With the camera branch added, accuracy is equal or lower (64 beams, Car / Pedestrian / Cyclist): LiDAR mode 75.0 / 57.6 / 60.6, both sensors 72.4 / 52.3 / 61.0, camera only about 0.
+
+Findings along the way: a LayerNorm applied over the modality axis made the fusion output constant; the left-right flip augmentation was not applied to the camera-LiDAR transform (28% depth-consistent points, 99.4% after the fix); the camera BEV was too sparse for a per-cell smoother (a U-Net encoder helped partly but not enough).
+
+**Limits:** the degradations are synthetic and of the types used for fitting; the rescorer was fitted on KITTI validation labels (cross-fitted); everything is evaluated on KITTI, not yet on the buggy's VLP-16.
 
 ## Current Progress
 
 **Completed**
-- KITTI data and OpenPCDet environment set up and working on the workstation.
-- Pretrained PointPillars LiDAR baseline reproduced, and the accuracy drop at 32 and 16 beams measured.
-- LiDAR fine-tuning with beam thinning and height shift, which recovered most of the loss at 16 beams.
-- Camera branch (ResNet-18, depth head, Lift-Splat) and the sensor-agnostic fusion model implemented.
-- A fusion bug found and fixed (the fusion output was ignoring both sensors). Earlier camera and fusion results were discarded and are being re-run.
-- LiDAR-to-camera distillation added to improve the camera-only path.
+- KITTI and OpenPCDet set up; pretrained PointPillars reproduced; accuracy at 32 and 16 beams measured.
+- LiDAR fine-tuning with beam thinning and height shift.
+- Learned camera-LiDAR fusion built, debugged and evaluated with a fair control (negative result).
+- YOLO late fusion evaluated at 64, 32 and 16 beams, with degraded-camera tests and a lightweight YOLOv8n.
 
 **In progress**
-- Fusion training (joint) and a LiDAR-only control run under the same training recipe, being run on Kaggle GPUs.
-- Evaluation of camera-only, LiDAR-only and both-sensor modes at 64, 32 and 16 beams.
+- Deployment of the models on hardware.
 
-**Planned**
-- Ablations (no modality dropout, no depth loss, no distillation).
-- ONNX export and CPU benchmark.
-- VLP-16 live data decoder and ROS2 YOLO + PointPillars baseline.
-- Camera-LiDAR calibration and mounting height measurement on the buggy, then depth-aware camera input with the D435.
-
-### Baseline results (fine-tuned LiDAR-only PointPillars, KITTI val, 3D AP_R40, Moderate)
-
-| LiDAR beams | Car | Pedestrian | Cyclist |
-|---|---|---|---|
-| 64 | 75.7 | 49.0 | 62.1 |
-| 32 | 70.2 | 46.0 | 52.3 |
-| 16 | 59.8 | 39.7 | 37.7 |
-
-Fusion results will be added here once the re-run is complete.
 
 ## Repository Structure
 
@@ -75,43 +83,43 @@ This repository holds only the files we wrote or changed. It is not a full copy 
 
 ```
 README.md
-docs/
-  DETECTION_PLAN.md                    # full project plan
-OpenPCDet/                             # files to copy over a clone of OpenPCDet
-  pcdet/models/camera_modules/         # camera branch and sensor-agnostic fusion
+docs/DETECTION_PLAN.md
+OpenPCDet/                  # files to copy over a clone of OpenPCDet
+  pcdet/models/camera_modules/        # camera branch and fusion (experimental)
   pcdet/models/detectors/pointpillar_fusion.py
-  pcdet/models/backbones_3d/vfe/pillar_vfe.py
-  pcdet/datasets/kitti/kitti_dataset.py            # camera data loading
-  pcdet/datasets/kitti/kitti_object_eval_python/   # CPU rotated-IoU evaluation
-  tools/cfgs/kitti_models/pointpillar_fusion.yaml
-  tools/cfgs/kitti_models/pointpillar_sparse.yaml
-irp_results/                           # training and evaluation scripts
-  train_sparse.py                      # fine-tuning with beam thinning and height shift
-  eval_beams.py                        # evaluation at 64 / 32 / 16 beams
-  merge_ckpt.py, final_table.py, diag_camera.py, summarize_results.py, gt_visualize.py
-kaggle_run/                            # Kaggle GPU training runner (added separately)
-  kernel-metadata.json
-  train_kaggle.py
+  pcdet/datasets/kitti/kitti_dataset.py   # camera loading + flip fix
+  tools/cfgs/kitti_models/pointpillar_fusion.yaml, pointpillar_sparse.yaml
+irp_results/                # training and evaluation scripts
+  train_sparse.py, eval_beams.py, final_table.py, merge_ckpt.py
+late_fusion/
+  latefuse.py               # YOLO rescoring + KITTI evaluation
+  latefuse2.py              # degraded-camera test
+  fit_export.py             # fit and export the final rule
+  rescore_rule.json         # the exported rule (added when fitted)
+diagnostics/
+  diag_align.py             # camera-LiDAR alignment test (found the flip bug)
+  overfit_camera.py         # camera-path overfit test
+kaggle_run/                 # Kaggle runner and kernel builders
 ```
 
 ## Setup and Usage
 
-1. Clone [OpenPCDet](https://github.com/open-mmlab/OpenPCDet) and install it following its instructions.
-2. Copy the contents of this repository's `OpenPCDet/` folder over your OpenPCDet clone (same paths), and register `PointPillarFusion` in `pcdet/models/detectors/__init__.py` if it is not already there.
-3. Download KITTI 3D Object Detection (velodyne, left color images, calibration, labels) and generate the info files as described in OpenPCDet's `docs/GETTING_STARTED.md`.
-4. Fine-tune the LiDAR branch on thinned scans:
+1. Clone [OpenPCDet](https://github.com/open-mmlab/OpenPCDet), install it, and copy this repository's `OpenPCDet/` folder over it. Download KITTI and generate the info files as in OpenPCDet's `docs/GETTING_STARTED.md`.
+2. Fine-tune the LiDAR branch on thinned scans:
    ```bash
    python irp_results/train_sparse.py --cfg_file cfgs/kitti_models/pointpillar_sparse.yaml --batch_size 4 --epochs 20 --extra_tag finetune_sparse
    ```
-5. Train the fusion model (modality probabilities are both / LiDAR-only / camera-only):
+3. Evaluate LiDAR-only detections at a beam count (saves `result.pkl`):
    ```bash
-   LAMBDA_DISTILL=1 LAMBDA_DEPTH=1 FUSION_MODALITY_PROBS="0.4,0.3,0.3" python irp_results/train_sparse.py --cfg_file cfgs/kitti_models/pointpillar_fusion.yaml --batch_size 2 --epochs 20 --extra_tag joint3 --set OPTIMIZATION.LR 0.0003
+   MODALITY=lidar python irp_results/eval_beams.py --beams 16 --cfg cfgs/kitti_models/pointpillar_fusion.yaml --ckpt <checkpoint.pth>
    ```
-6. Evaluate each mode at each beam count (`MODALITY` is `both`, `lidar` or `camera`):
+4. Rescore with YOLO and evaluate:
    ```bash
-   MODALITY=both python irp_results/eval_beams.py --beams 16 --cfg cfgs/kitti_models/pointpillar_fusion.yaml --ckpt <checkpoint.pth>
+   pip install ultralytics scikit-learn
+   python late_fusion/latefuse.py --infos <kitti_infos_val.pkl> --imgdir <training/image_2> --pkl lidar16=<result.pkl> --out lf_out
    ```
+5. Degraded-camera test: `python late_fusion/latefuse2.py ...` (same inputs, plus `--models yolov8x.pt yolov8n.pt`).
 
 ## Acknowledgements
 
-Built on [OpenPCDet](https://github.com/open-mmlab/OpenPCDet) and the KITTI dataset.
+Built on [OpenPCDet](https://github.com/open-mmlab/OpenPCDet), [Ultralytics YOLO](https://github.com/ultralytics/ultralytics) and the KITTI dataset.
